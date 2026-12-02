@@ -1,0 +1,11 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+const env={URL};runInNewContext(readFileSync(new URL('../ember-local/routes.js',import.meta.url),'utf8'),env);
+const r=env.ghostV48Routes,base='http://127.0.0.1:36557/'+'A'.repeat(32)+'/';
+const ctx=r.parse(base+'create');
+test('original local page routes resolve within the exact session',()=>{assert.equal(ctx.page,'create');assert.equal(r.parse(base+'token').page,'token');assert.equal(r.path(ctx,'token'),ctx.base+'token');assert.equal(r.parse(base).page,'create');});
+test('create and trade endpoints are route-bound',()=>{assert.equal(r.endpoint(ctx,'create','create'),ctx.base+'create/start');assert.equal(r.endpoint(ctx,'token','buy'),ctx.base+'token/buy');assert.equal(r.endpoint(ctx,'token','decision'),ctx.base+'token/decision');assert.throws(()=>r.endpoint(ctx,'create','buy'));assert.throws(()=>r.endpoint(ctx,'token','create'));});
+test('public, alternate-origin and query-supplied deployment routes refused',()=>{for(const u of ['https://privacycash.fun/create','https://127.0.0.1:36557/'+'A'.repeat(32)+'/create',base+'create?rail=native',base+'token#trade',base+'../create',base+'wallet',base+'https://example.invalid','http://localhost:36557/'+'A'.repeat(32)+'/create'])assert.throws(()=>r.parse(u),u);});
+test('unknown action and malformed session have no fallback',()=>{assert.throws(()=>r.endpoint(ctx,'create','sendTransaction'));assert.throws(()=>r.endpoint(ctx,'token','constructor'));assert.throws(()=>r.path(ctx,'https://example.invalid'));assert.throws(()=>r.path({base:'//example.invalid/'},'create'));});

@@ -1,0 +1,118 @@
+//! Local synthetic application-runtime bridge. Real proof worker and V4.6 execution driver; no production wallet or live funds.
+//! No production endpoint, wallet import, public deployment or service API.
+use super::*;
+use crate::ghost_economics::{Action,State,SUPPLY};
+use crate::ghost_plan::Market;
+use solana_instruction::AccountMeta;
+use spr_hasher::{Hasher,Poseidon,Sha256};
+use spr_program::{Field,from_bytes,to_bytes};
+use spr_transaction::Mint;
+use zolana_ring_client::{Initialize,RingKind};
+use spr_test_utils::test_validator_asserts::wait_for_merkle_proofs;
+use std::{fs,process::{Command,Stdio},io::{BufRead,BufReader,Write}};
+use serde_json::{json,Value};
+const APP:Address=Address::new_from_array([0x4b;32]);
+const SYSTEM:Address=Address::new_from_array([0;32]);
+const DOMAIN:[u8;32]=[0xd6;32];
+const AMOUNT:u64=100_000_000;
+const MARKET:&[u8]=b"ghost-v4-pub-market";
+const RESERVE:&[u8]=b"ghost-v4-pub-reserve";
+type Word=[u8;32];
+fn field(w:&Word)->Field{from_bytes(w).unwrap()}
+fn hp<const N:usize>(v:[Field;N])->Field{
+ let b:Vec<Word>=v.iter().map(to_bytes).collect();let r:Vec<&[u8]>=b.iter().map(|x|&x[..]).collect();field(&Poseidon::hashv(&r).unwrap())
+}
+fn current_membership(env:&TestEnv,leaves:&[Word])->Result<()> {
+ let mut account=fetch_account(env.client.rpc(),&env.tree)?;
+ ensure!(account.owner==Address::new_from_array(SHIELDED_POOL_PROGRAM_ID));
+ let mut tree=TreeAccount::from_bytes(&mut account.data,env.tree.to_bytes())?;
+ let u=tree.utxo_tree();let actual=u.root();let count=u.next_index();
+ let proofs=wait_for_merkle_proofs(env.client.indexer(),env.tree,leaves);
+ ensure!(proofs.len()==leaves.len());
+ for (p,leaf) in proofs.iter().zip(leaves){
+  ensure!(&p.leaf==leaf&&p.root==actual&&p.leaf_index<count&&p.path.len()==32,"output path not at current local tree root");
+  let mut h=field(leaf);let mut i=p.leaf_index;
+  for sibling in &p.path{let s=field(sibling);h=if i&1==0{hp([h,s])}else{hp([s,h])};i>>=1;}
+  ensure!(to_bytes(&h)==actual,"invalid local Merkle path");
+ }
+ Ok(())
+}
+#[test]
+fn ghost_v47_local_application_runtime()->Result<()> {
+ // Upstream test bootstrap is allowed only with a newly isolated loopback scope.
+ let root=std::path::PathBuf::from(std::env::var("GHOST_FIRST_BUY_ROOT")?);
+ for name in ["ZOLANA_LOCALNET_URL","ZOLANA_INDEXER_URL","ZOLANA_PROVER_URL"] {let v=std::env::var(name)?;ensure!(v.starts_with("http://127.0.0.1:")&&v[17..].bytes().all(|b|b.is_ascii_digit()),"local endpoints only");}
+ ensure!(std::env::var("ZOLANA_RING_SURFPOOL_FIXTURE")?=="1");
+ let tier: u16=std::env::var("GHOST_TEST_FEE_BPS")?.parse()?;
+ ensure!(tier==300,"local activation test fee tier");
+ // Explicitly load the retained, independently sealed SPL Token executable
+ // before upstream fixture bootstrap. Do not rely on Surfpool's bundled token.
+ let token_elf=std::env::var("GHOST_V47_TOKEN_ELF")?;
+ ensure!(std::path::Path::new(&token_elf).is_absolute(),"absolute pinned SPL Token artifact required");
+ let env=setup_with_programs(&[
+  (APP,"target/deploy/ghost_local_v4_funded_activation.so"),
+  (pda::spl_token_program_id(),token_elf.as_str()),
+ ])?;
+ ensure!(std::env::var("ZOLANA_LOCALNET_URL")?=="http://127.0.0.1:23899","unexpected fixture RPC port");
+ let rpc=env.client.rpc();let ring_id=custom_ring_program_id()?;let ring=CustomRing::new(ring_id);let tree_id=env.tree_id(env.tree)?;
+ let auditor=X25519Keypair::new();let payer=env.payer.pubkey();
+ let init=Initialize{ring,payer,authority:payer,auditor_pubkey:auditor.pubkey(),kind:RingKind::AuditOnly,roles:RingRoleKeys::of(&env.payer).roles(&env.payer),policy:None}.instruction()?;
+ send(rpc,&env.payer,&[init])?;env.set_authority_rail(ring,AuthorityRail::Closed)?;enroll_actors(&env,ring)?;
+ let mint=Mint::new(env.usdc_mint,USDC_ASSET_ID);let market=Address::find_program_address(&[MARKET,ring_id.as_ref(),mint.asset.as_ref()],&APP).0;
+ let reserve_pda=Address::find_program_address(&[RESERVE,market.as_ref(),ring_id.as_ref()],&APP).0;
+ // Fresh, disposable, test-generated role keys only. Never load a wallet file.
+ let reserve_viewer=ShieldedKeypair::new_ed25519()?;
+ let reserve_keys=pda_keys(&reserve_pda,&reserve_viewer)?;let reserve=reserve_keys.address()?;
+ ensure!(reserve.viewing_pubkey==reserve_viewer.shielded_address()?.viewing_pubkey,"fresh reserve viewing role mismatch");
+ let trader_key=ShieldedKeypair::new_ed25519()?;let trader=&trader_key;let trader_addr=trader.shielded_address()?;
+ let creator_key=ShieldedKeypair::new_ed25519()?;let platform_key=ShieldedKeypair::new_ed25519()?;let creator=creator_key.shielded_address()?;let platform=platform_key.shielded_address()?;
+ env.fund(creator_key.pubkey(),1_000_000_000)?;env.fund(platform_key.pubkey(),1_000_000_000)?;env.fund(trader.pubkey(),1_000_000_000)?;
+ EnrollOwners{ring,owners:&[&creator_key,&platform_key,trader],env:&env}.send()?;
+ let ids_raw=[DOMAIN,APP.to_bytes(),market.to_bytes(),mint.asset.to_bytes(),SHIELDED_POOL_PROGRAM_ID,pda::protocol_config().to_bytes(),Sha256::hash(&fs::read(root.join("program/keys/genesis.vk"))?)?,Sha256::hash(&fs::read(root.join("program/keys/transition.vk"))?)?,ring_id.to_bytes()];
+ let policy_addr=Address::find_program_address(&[custom_ring_interface::RingPolicy::SEED],&ring_id).0;
+ let mut reserved=Vec::new();reserved.extend(b"GHRESV04");reserved.extend([4,0]);reserved.extend(tier.to_le_bytes());reserved.extend(10000u16.to_le_bytes());reserved.extend([0;2]);for w in ids_raw{reserved.extend(w)}for who in [reserve,creator,platform]{reserved.extend(who.solana_address()?.to_bytes());reserved.extend(who.nullifier_pubkey)}reserved.extend([0;104]);ensure!(reserved.len()==600);
+ let reserve_metas=vec![AccountMeta::new(payer,true),AccountMeta::new(market,false),AccountMeta::new_readonly(creator_key.pubkey(),true),AccountMeta::new_readonly(platform_key.pubkey(),true),AccountMeta::new_readonly(env.usdc_mint,false),AccountMeta::new_readonly(policy_addr,false),AccountMeta::new_readonly(ring.ring_auth_pda(),false),AccountMeta::new_readonly(SYSTEM,false)];
+ let reserve_ix=Instruction{program_id:APP,accounts:reserve_metas.clone(),data:[b"GHRSRV04".as_slice(),reserved.as_slice()].concat()};
+ let init_signers:Vec<&dyn Signer>=vec![&env.payer,&creator_key,&platform_key];
+ let pristine_mint=fetch_account(rpc,&env.usdc_mint)?;let pristine_tree=fetch_account(rpc,&env.tree)?;
+ ensure!(pristine_mint.data.len()==82&&pristine_mint.data[44]==6&&pristine_mint.data[..4]==1u32.to_le_bytes()&&pristine_mint.data[4..36]==payer.to_bytes()&&pristine_mint.data[36..44]==0u64.to_le_bytes());
+ let reservation_sig=rpc.create_and_send_transaction(&[reserve_ix.clone()],payer,&init_signers,ComputeBudgetConfig::new(300_000))?;
+ let reserved_account=fetch_account(rpc,&market)?;ensure!(reserved_account.owner==APP&&reserved_account.data==reserved,"reserved identity mismatch");
+ assert_account_unchanged(rpc,&env.usdc_mint,&pristine_mint)?;assert_account_unchanged(rpc,&env.tree,&pristine_tree)?;
+ println!("GHOST_LOCAL_IDENTITY_RESERVED signature={reservation_sig} supply=0");
+ // The coordinator and all proof/custody authorization remain unchanged.
+ // This is a fixed, newly created synthetic mint from the isolated fixture.
+ // Prepare an ordinary native deposit proof while the source holds zero tokens.
+ let token_program=pda::spl_token_program_id();let ata=create_token_account(rpc,&env.payer,&env.usdc_mint,&payer)?;
+ let vault=pda::spl_interface(&env.usdc_mint);
+ let before_source=fetch_account(rpc,&ata)?;let before_vault=fetch_account(rpc,&vault)?;let before_funding_tree=fetch_account(rpc,&env.tree)?;
+ ensure!(token_amount(&before_source)==0&&token_amount(&before_vault)==0,"fresh test token balances");
+ assert_account_unchanged(rpc,&env.usdc_mint,&pristine_mint)?;
+ let mut mint_data=vec![spr_interface::SPL_TOKEN_MINT_TO_DISCRIMINATOR];mint_data.extend_from_slice(&SUPPLY.to_le_bytes());
+ let issue=Instruction{program_id:token_program,accounts:vec![AccountMeta::new(env.usdc_mint,false),AccountMeta::new(ata,false),AccountMeta::new_readonly(payer,true)],data:mint_data};
+ let revoke=Instruction{program_id:token_program,accounts:vec![AccountMeta::new(env.usdc_mint,false),AccountMeta::new_readonly(payer,true)],data:vec![6,0,0]};
+ let deposit=RingDeposit{ring,payer:&env.payer,recipient:DepositRecipient::Confidential(reserve),tree:env.tree,asset:DepositAsset::Spl(DepositSplAccounts{mint:env.usdc_mint,user_token:ata,token_program}),amount:SUPPLY,cosigner:None,list_salt:None,tags:None};
+ let client=env.client.ring_client();
+ let attempt=env.run(deposit.prepare(client.zolana()))?;
+ ensure!(attempt.depositor()==payer&&attempt.co_signer().is_none());
+ let deposit_ix=env.run(attempt.prove(client))?;
+ ensure!(deposit_ix.program_id==ring_id&&attempt.utxos().len()==1&&attempt.utxos()[0].amount==SUPPLY&&attempt.utxos()[0].owner==reserve.signing_pubkey&&attempt.utxos()[0].asset==mint&&attempt.utxos()[0].ring_program_id==Some(ring_id));
+ let funding_budget=ComputeBudgetConfig::new(1_400_000);
+ let [base_utxo]=attempt.utxos() else{anyhow::bail!("expected one reserve deposit output")};
+ ensure!(deposit_ix.program_id==ring_id&&base_utxo.amount==SUPPLY&&base_utxo.owner==reserve.signing_pubkey&&base_utxo.asset==mint&&base_utxo.ring_program_id==Some(ring_id));
+ let batch=[issue,revoke,deposit_ix];
+ ensure!(spr_client::transaction_size(&payer,&batch,funding_budget)?.fits(),"local funding transaction exceeds packet budget");
+ let funding_sig=rpc.create_and_send_transaction(&batch,payer,&[&env.payer],funding_budget)?;
+ let minted=fetch_account(rpc,&env.usdc_mint)?;ensure!(minted.data.len()==82&&minted.data[44]==6&&minted.data[..4]==[0;4]&&minted.data[46..50]==[0;4]&&u64::from_le_bytes(minted.data[36..44].try_into()?)==SUPPLY,"fixture mint mismatch");
+ ensure!(token_amount(&fetch_account(rpc,&ata)?)==0&&token_amount(&fetch_account(rpc,&vault)?)==SUPPLY,"atomic funding balance mismatch");
+ assert_account_unchanged(rpc,&market,&reserved_account)?;
+ let base_note=pda_note(&env,base_utxo.clone(),None)?;
+ current_membership(&env,&[base_note.utxo_hash])?;
+ println!("GHOST_LOCAL_ATOMIC_FUNDING_SETTLED signature={funding_sig} supply={SUPPLY} source_balance=0 vault_balance={SUPPLY} mint_authority_revoked=true");
+ let quote=env.run(RingDeposit{ring,payer:trader,recipient:DepositRecipient::Confidential(trader_addr),tree:env.tree,asset:DepositAsset::Sol,amount:AMOUNT,cosigner:None,list_salt:None,tags:None}.send(env.client.ring_client()))?;
+ let actor_note=indexed_note(quote.utxo,trader,&env,env.tree)?;
+ let witness=wait_for_merkle_proof(env.client.indexer(),env.tree,base_note.utxo_hash);
+ let mut tree_account=fetch_account(rpc,&env.tree)?;let mut tree=TreeAccount::from_bytes(&mut tree_account.data,env.tree.to_bytes())?;let u=tree.utxo_tree();let count=u.next_index();let actual_root=u.root();
+ ensure!(witness.root==actual_root&&witness.leaf_index<count&&witness.path.len()==32,"indexed genesis path not at current local tree root");
+
+ current_membership(&env,&[base_note.utxo_hash,actor_note.utxo_hash])?;

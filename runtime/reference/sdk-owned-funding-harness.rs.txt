@@ -1,0 +1,111 @@
+//! Local SDK-owned enrollment and funding acceptance. Rust provides only the authorized test writer, mint bootstrap, and independent ledger observations.
+//! No production endpoint, wallet import, public deployment or service API.
+use super::*;
+use crate::ghost_economics::SUPPLY;
+use base64::Engine as _;
+use solana_instruction::AccountMeta;
+use spr_hasher::{Hasher,Poseidon};
+use spr_program::{Field,from_bytes,to_bytes};
+use zolana_ring_client::{Initialize,RingKind};
+use spr_test_utils::test_validator_asserts::wait_for_merkle_proofs;
+use std::{fs,process::{Command,Stdio},io::{BufRead,BufReader,Write}};
+use serde_json::{json,Value};
+const APP:Address=Address::new_from_array([0x4b;32]);
+const SYSTEM:Address=Address::new_from_array([0;32]);
+const DOMAIN:[u8;32]=[0xd6;32];
+const AMOUNT:u64=100_000_000;
+const MARKET:&[u8]=b"ghost-v4-pub-market";
+const RESERVE:&[u8]=b"ghost-v4-pub-reserve";
+type Word=[u8;32];
+fn field(w:&Word)->Field{from_bytes(w).unwrap()}
+fn hp<const N:usize>(v:[Field;N])->Field{
+ let b:Vec<Word>=v.iter().map(to_bytes).collect();let r:Vec<&[u8]>=b.iter().map(|x|&x[..]).collect();field(&Poseidon::hashv(&r).unwrap())
+}
+fn finalized_membership(env:&TestEnv,leaves:&[Word],min_slot:u64)->Result<Value>{
+ ensure!(leaves.len()==2&&leaves[0]!=leaves[1],"two distinct commitments required");
+ let proofs=wait_for_merkle_proofs(env.client.indexer(),env.tree,leaves);
+ let result:Value=env.client.rpc().client().send(solana_rpc_client_api::request::RpcRequest::GetAccountInfo,json!([env.tree.to_string(),{"encoding":"base64","commitment":"finalized","minContextSlot":min_slot}]))?;
+ let slot=result["context"]["slot"].as_u64().context("missing finalized slot")?;
+ ensure!(slot>=min_slot&&result["value"]["owner"]==Address::new_from_array(SHIELDED_POOL_PROGRAM_ID).to_string()&&result["value"]["data"][1]=="base64","wrong finalized tree account");
+ let mut data=base64::engine::general_purpose::STANDARD.decode(result["value"]["data"][0].as_str().context("tree data")?)?;
+ let mut tree=TreeAccount::from_bytes(&mut data,env.tree.to_bytes())?;let u=tree.utxo_tree();let actual=u.root();let count=u.next_index();
+ ensure!(proofs.len()==leaves.len());let mut observations=Vec::new();
+ for (p,leaf) in proofs.iter().zip(leaves){
+  ensure!(&p.leaf==leaf&&p.root==actual&&p.leaf_index<count&&p.path.len()==32,"output path not at finalized tree root");
+  let mut h=field(leaf);let mut i=p.leaf_index;
+  for sibling in &p.path{let s=field(sibling);h=if i&1==0{hp([h,s])}else{hp([s,h])};i>>=1;}
+  ensure!(to_bytes(&h)==actual,"invalid local Merkle path");
+  observations.push(json!({"anchor":hex::encode(leaf),"root":hex::encode(actual),"count":count.to_string(),"position":p.leaf_index.to_string()}));
+ }
+ Ok(json!({"state":"CURRENT_FINALIZED_MEMBERSHIP_VERIFIED","tree":env.tree.to_string(),"treeId":env.tree_id(env.tree)?,"slot":slot,"anchors":leaves.iter().map(hex::encode).collect::<Vec<_>>(),"proofs":observations}))
+}
+fn read_sdk_message(output:&mut impl BufRead,kind:&str)->Result<Value>{
+ let mut line=String::new();ensure!(output.read_line(&mut line)?!=0&&line.len()<=16384,"SDK child closed or oversized message");let v:Value=serde_json::from_str(&line)?;ensure!(v["kind"]==kind,"unexpected SDK child stage");Ok(v)
+}
+fn sdk_address(v:&Value)->Result<Address>{Ok(v.as_str().context("SDK public address")?.parse()?)}
+fn sdk_word(v:&Value)->Result<Word>{let b=hex::decode(v.as_str().context("SDK commitment")?)?;b.try_into().map_err(|_|anyhow!("SDK commitment width"))}
+fn sdk_response(input:&mut impl Write,v:Value)->Result<()>{writeln!(input,"{}",serde_json::to_string(&v)?)?;input.flush()?;Ok(())}
+#[test]
+fn ghost_v47_local_application_runtime()->Result<()> {
+ // Upstream test bootstrap is allowed only with a newly isolated loopback scope.
+ let root=std::path::PathBuf::from(std::env::var("GHOST_FIRST_BUY_ROOT")?);
+ for name in ["ZOLANA_LOCALNET_URL","ZOLANA_INDEXER_URL","ZOLANA_PROVER_URL"] {let v=std::env::var(name)?;ensure!(v.starts_with("http://127.0.0.1:")&&v[17..].bytes().all(|b|b.is_ascii_digit()),"local endpoints only");}
+ ensure!(std::env::var("ZOLANA_RING_SURFPOOL_FIXTURE")?=="1");
+ let tier: u16=std::env::var("GHOST_TEST_FEE_BPS")?.parse()?;
+ ensure!(tier==300,"local activation test fee tier");
+ // Explicitly load the retained, independently sealed SPL Token executable
+ // before upstream fixture bootstrap. Do not rely on Surfpool's bundled token.
+ let token_elf=std::env::var("GHOST_V47_TOKEN_ELF")?;
+ ensure!(std::path::Path::new(&token_elf).is_absolute(),"absolute pinned SPL Token artifact required");
+ let env=setup_with_programs(&[
+  (APP,"target/deploy/ghost_local_v4_funded_activation.so"),
+  (pda::spl_token_program_id(),token_elf.as_str()),
+ ])?;
+ ensure!(std::env::var("ZOLANA_LOCALNET_URL")?=="http://127.0.0.1:23899","unexpected fixture RPC port");
+ let rpc=env.client.rpc();let ring_id=custom_ring_program_id()?;let ring=CustomRing::new(ring_id);let tree_id=env.tree_id(env.tree)?;
+ let auditor=X25519Keypair::new();let payer=env.payer.pubkey();
+ let init=Initialize{ring,payer,authority:payer,auditor_pubkey:auditor.pubkey(),kind:RingKind::AuditOnly,roles:RingRoleKeys::of(&env.payer).roles(&env.payer),policy:None}.instruction()?;
+ send(rpc,&env.payer,&[init])?;env.set_authority_rail(ring,AuthorityRail::Closed)?;
+ // The service writer is the exact role named by the fresh ring policy.
+ let registry=env.run(ring.require_policy(env.client.as_async()))?.tracking;
+ let service=RingRpcSpec{env:&env,ring:ring_id,auditor}.serve()?;
+ ensure!(service.url.starts_with("http://127.0.0.1:"),"nonlocal registry service");
+ println!("GHOST_V48_SDK_AUTHORIZED_WRITER_STARTED_LOCAL_ONLY");
+ let site=std::env::var("GHOST_V47_SITE")?;let runtime=std::env::var("GHOST_V47_RUNTIME")?;
+ let mut child=Command::new("timeout").args(["--signal=TERM","--kill-after=5s","1200s","node","--import","tsx","ops/ghost-v47/run-sdk-owned-funding.mjs",&runtime,&token_elf]).arg(&root).current_dir(site).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+ let outcome=(||->Result<Value>{
+  let mut input=child.stdin.take().context("SDK child input")?;let mut output=BufReader::new(child.stdout.take().context("SDK child output")?);
+  sdk_response(&mut input,json!({"kind":"bootstrap","ring":ring_id.to_string(),"mint":env.usdc_mint.to_string(),"tree":env.tree.to_string(),"treeId":tree_id,"registry":registry.to_string(),"writer":payer.to_string(),"servicePublicKey":service.service.to_string(),"writerOrigin":service.url.clone()}))?;
+  let funder=sdk_address(&read_sdk_message(&mut output,"funder")?["address"])?;
+  ensure!(funder!=payer&&funder!=SYSTEM&&funder!=APP&&funder!=ring_id,"invalid fresh SDK funder");
+  env.fund(funder,1_000_000_000)?;
+  let pristine=fetch_account(rpc,&env.usdc_mint)?;ensure!(pristine.data.len()==82&&pristine.data[..4]==1u32.to_le_bytes()&&pristine.data[4..36]==payer.to_bytes()&&pristine.data[36..44]==0u64.to_le_bytes()&&pristine.data[44]==6&&pristine.data[46..50]==[0;4],"fresh mint required");
+  // Transfer only this empty local mint's authority to the SDK funder. The
+  // SDK must subsequently issue and revoke in its own atomic deposit batch.
+  let mut data=vec![6,0,1];data.extend_from_slice(&funder.to_bytes());
+  send(rpc,&env.payer,&[Instruction{program_id:pda::spl_token_program_id(),accounts:vec![AccountMeta::new(env.usdc_mint,false),AccountMeta::new_readonly(payer,true)],data}])?;
+  let source=create_token_account(rpc,&env.payer,&env.usdc_mint,&funder)?;let vault=pda::spl_interface(&env.usdc_mint);
+  ensure!(token_amount(&fetch_account(rpc,&source)?)==0&&token_amount(&fetch_account(rpc,&vault)?)==0,"fresh token balances required");
+  sdk_response(&mut input,json!({"kind":"funder-ready","source":source.to_string(),"vault":vault.to_string()}))?;
+  let req=read_sdk_message(&mut output,"fund-roles")?;let roles=req["addresses"].as_array().context("fresh SDK roles")?;ensure!(roles.len()==3);
+  let owners=roles.iter().map(sdk_address).collect::<Result<Vec<_>>>()?;ensure!(owners.iter().all(|a|*a!=payer&&*a!=funder&&*a!=SYSTEM&&*a!=APP&&*a!=ring_id)&&owners[0]!=owners[1]&&owners[0]!=owners[2]&&owners[1]!=owners[2],"fresh distinct SDK owners required");
+  for who in &owners{env.fund(*who,1_000_000_000)?;}
+  sdk_response(&mut input,json!({"kind":"roles-ready"}))?;
+  let req=read_sdk_message(&mut output,"membership")?;ensure!(req["tree"]==env.tree.to_string()&&req["treeId"].as_u64()==Some(u64::from(tree_id)),"wrong membership tree");
+  let values=req["anchors"].as_array().context("SDK deposit anchors")?;ensure!(values.len()==2);let anchors=values.iter().map(sdk_word).collect::<Result<Vec<_>>>()?;
+  let membership=finalized_membership(&env,&anchors,req["minSlot"].as_u64().context("minimum finality slot")?)?;
+  sdk_response(&mut input,json!({"kind":"membership-result","membership":membership}))?;
+  let result=read_sdk_message(&mut output,"result")?["report"].clone();
+  ensure!(result["state"]=="SDK_FUNDING_SEQUENCE_MATCHED_LOCAL_ONLY"&&result["sdkFunding"]=="EXERCISED_PINNED_TYPESCRIPT_SDK"&&result["production"]=="BLOCKED"&&result["release"]=="BLOCKED"&&result["enrollments"]==3&&result["fundingTransactions"]==2&&result["receiptCount"]==3&&result["mintAuthorityRevoked"]==true,"SDK funding evidence incomplete");
+  ensure!(result["owners"]==json!(owners.iter().map(ToString::to_string).collect::<Vec<_>>())&&result["anchors"]==json!(anchors.iter().map(hex::encode).collect::<Vec<_>>())&&result["funder"]==funder.to_string()&&result["source"]==source.to_string()&&result["vault"]==vault.to_string(),"SDK report differs from independently observed fixture");
+  let mint=fetch_account(rpc,&env.usdc_mint)?;ensure!(mint.data.len()==82&&mint.data[44]==6&&mint.data[..4]==[0;4]&&mint.data[46..50]==[0;4]&&u64::from_le_bytes(mint.data[36..44].try_into()?)==SUPPLY,"SDK mint supply or authority differs");
+  ensure!(token_amount(&fetch_account(rpc,&source)?)==0&&token_amount(&fetch_account(rpc,&vault)?)==SUPPLY,"SDK funding balance differs");
+  let market=sdk_address(&result["market"])?;let market_account=fetch_account(rpc,&market)?;ensure!(market_account.owner==APP&&market_account.data.len()==600&&market_account.data[9]==0,"market must remain reserved for funding-only gate");
+  finalized_membership(&env,&anchors,result["membershipSlot"].as_u64().context("finality slot")?)?;
+  Ok(result)
+ })();
+ if outcome.is_err(){let _=child.kill();}let status=child.wait()?;let result=outcome?;ensure!(status.success(),"SDK funding child failed");
+ let file=root.join("evidence/v48-sdk-owned-funding.json");let mut out=fs::OpenOptions::new().write(true).create_new(true).open(file)?;out.write_all(serde_json::to_string(&result)?.as_bytes())?;out.sync_all()?;
+ println!("GHOST_V48_SDK_FUNDING_LEDGER_MATCHED enrollments=3 funding_transactions=2 supply_raw={SUPPLY} quote_lamports={AMOUNT} memberships=2");
+ Ok(())
+}

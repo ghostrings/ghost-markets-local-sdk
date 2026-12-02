@@ -1,0 +1,12 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {discardOneSendAcknowledgement} from '../../server/src/ghost-v4-private/v48-ack-loss.mjs';
+import {openExecutionJournal} from '../../server/src/ghost-v4-private/execution-journal.mjs';
+const hash=n=>String(n).repeat(64),sig='A'.repeat(88),market=hash(1);
+const intent={schema:'GHOST_LOCAL_V4_EXECUTION_INTENT_1',market,candidateId:hash(2),clusterGenesisHash:'B'.repeat(44),step:'open',signature:sig,messageSha256:hash(3),wireSha256:hash(4),submittedAt:1,before:{market:hash(5),buffer:null},after:{market:hash(5),buffer:hash(6)}};
+test('one actual send call loses reply, future send denied, reads unaffected',async()=>{const calls=[],f=discardOneSendAcknowledgement(async(m,p)=>{calls.push([m,p]);return m==='sendTransaction'?sig:null;});await assert.rejects(f.rpc('sendTransaction',['wire']),/discarded/);assert.deepEqual(f.state(),{attempts:1,discarded:true});await assert.rejects(f.rpc('sendTransaction',['wire']),/no retry/);assert.equal(await f.rpc('getTransaction',[sig]),null);assert.deepEqual(calls.map(x=>x[0]),['sendTransaction','getTransaction']);});
+test('underlying failure remains unknown and cannot masquerade as injected reply loss',async()=>{let calls=0;const f=discardOneSendAcknowledgement(async()=>{calls++;throw Error('offline');});await assert.rejects(f.rpc('sendTransaction',[]),/offline/);assert.deepEqual(f.state(),{attempts:1,discarded:false});await assert.rejects(f.rpc('sendTransaction',[]),/no retry/);assert.equal(calls,1);});
+test('real durable journal survives lost reply, unknown stays unresolved, only exact observation closes',async()=>{const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ghost-ack-loss-'));try{const f=discardOneSendAcknowledgement(async()=>sig);await openExecutionJournal(dir).withLock(market,async j=>{j.reserve(intent);await assert.rejects(f.rpc('sendTransaction',['wire']));});await openExecutionJournal(dir).withLock(market,j=>{assert.deepEqual(j.pending(),intent);assert.throws(()=>j.reserve({...intent,signature:'C'.repeat(88)}));assert.throws(()=>j.finish(intent,{state:'FINALIZED_LOCAL_MATCHED',slot:1,observed:intent.before}));});await openExecutionJournal(dir).withLock(market,j=>{j.finish(intent,{state:'FINALIZED_LOCAL_MATCHED',slot:2,observed:intent.after});assert.equal(j.pending(),null);});assert.ok(fs.existsSync(path.join(dir,'receipt-'+sig+'.json')));assert.equal(f.state().attempts,1);}finally{fs.rmSync(dir,{recursive:true,force:true});}});

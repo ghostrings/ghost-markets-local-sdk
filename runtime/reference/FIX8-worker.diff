@@ -1,0 +1,54 @@
+--- original/worker.py
++++ fix8/worker-fix8.py
+@@ -61,10 +61,26 @@
+     for kind,offset in [('genesis',208),('transition',240)]:need(raw[offset:offset+32].hex()==sha(root/'keys'/f'{kind}.vk'),'market verification key mismatch')
+     need(raw[8]==4 and raw[12:14]==(10000).to_bytes(2,'little'),'profile or lock differs')
+     return raw
++def configured_directory(name):
++    value=os.environ.get(name,'');p=Path(value)
++    need(bool(value) and p.is_absolute(),'missing absolute local workspace configuration')
++    p=p.resolve(strict=True);need(p.is_dir(),'local workspace directory missing');return p
++def prepare_dependencies(job,circuit):
++    upstream=configured_directory('GHOST_V47_UPSTREAM')
++    (job/'upstream').symlink_to(upstream,target_is_directory=True)
++    for rel in ('zolana/sdk-libs/circuit/Cargo.toml','zolana/program-libs/interface/Cargo.toml'):
++        manifest=(upstream/rel).resolve(strict=True)
++        need(manifest.is_file() and (circuit/'../../upstream'/rel).resolve(strict=True)==manifest,'circuit dependency layout differs')
++def check_compiled(circuit,kind,cfg):
++    compiled=circuit/'target/xark'/f'ghost-ring-{kind}-v4-candidate'/'circuit.xbc'
++    need(compiled.is_file() and not compiled.is_symlink() and sha(compiled)==cfg['circuitDigests'][kind],'compiled circuit differs from runtime pin')
+ def environment(home):
+     # No inherited application credentials or RPC URLs. Existing compiler tools
+     # are available on PATH if required by the pinned Xark CLI.
+-    return {'HOME':str(home),'PATH':os.environ.get('PATH','/usr/bin:/bin'),'LANG':'C.UTF-8','LC_ALL':'C','CARGO_NET_OFFLINE':'true','TERM':'dumb','RUST_BACKTRACE':'0','RUST_MIN_STACK':'16777216'}
++    cargo=configured_directory('CARGO_HOME');rustup=configured_directory('RUSTUP_HOME')
++    need(os.environ.get('RUSTUP_TOOLCHAIN')=='1.98.1','local Rust toolchain differs')
++    need((rustup/'toolchains'/'1.98.1-x86_64-unknown-linux-gnu'/'bin'/'rustc').is_file(),'pinned local Rust compiler missing')
++    return {'HOME':str(home),'PATH':os.environ.get('PATH','/usr/bin:/bin'),'LANG':'C.UTF-8','LC_ALL':'C','CARGO_NET_OFFLINE':'true','TERM':'dumb','RUST_BACKTRACE':'0','RUST_MIN_STACK':'16777216','CARGO_HOME':str(cargo),'RUSTUP_HOME':str(rustup),'RUSTUP_TOOLCHAIN':'1.98.1','RUSTUP_AUTO_INSTALL':'0','RUSTUP_NO_UPDATE_CHECK':'1'}
+ def run(cmd,cwd,home,timeout,input_bytes=None,capture=False):
+     p=subprocess.Popen([str(x) for x in cmd],cwd=cwd,env=environment(home),stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,stdout=subprocess.PIPE if capture else subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+     try:out,_=p.communicate(input_bytes,timeout=timeout)
+@@ -85,7 +101,7 @@
+     fd=os.open(lock,os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+     with os.fdopen(fd,'wb') as f:
+         private_file(lock);fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+-        check_runtime(root);validate_record(root,req);kind=req['kind'];request=dict(req)
++        cfg=check_runtime(root);validate_record(root,req);kind=req['kind'];request=dict(req)
+         if kind=='genesis':request['salt']=field_salt()
+         if kind=='transition':
+             request['new_salt']=field_salt();request['transition_salt']=field_salt()
+@@ -101,10 +117,14 @@
+             witness=result.pop('witness');need(type(witness) is str and 0<len(witness.encode())<=MAX,'witness encoding')
+             loads(witness)  # Actual Xark declared-json output; no caller-supplied path or command.
+             circuit=job/'circuit'/kind;circuit.parent.mkdir(mode=0o700);shutil.copytree(root/'circuit'/kind,circuit,symlinks=False)
++            prepare_dependencies(job,circuit)
++            check_compiled(circuit,kind,cfg)
+             inp=job/'inputs.json';inp.write_text(witness,encoding='utf-8');inp.chmod(0o600)
+             run([xark,'prove','--inputs',inp],circuit,home,1200)
++            check_compiled(circuit,kind,cfg)
+             run([xark,'verify'],circuit,home,300)
+             export=job/'export';run([xark,'export','--out',export,'--crate-name','ghost-local-application-proof'],circuit,home,120)
++            check_compiled(circuit,kind,cfg)
+             proof=validate_export(export,kind,public,(root/'keys'/f'{kind}.vk').read_bytes())
+             result.update(proofHex=proof.hex(),setup='SEEDED_LOCAL_TEST_ONLY',verification='XARK_CLI_VERIFIED_BEFORE_EXPORT',proofSha256=hashlib.sha256(proof).hexdigest())
+             return result

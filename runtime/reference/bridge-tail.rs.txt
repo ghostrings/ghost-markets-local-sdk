@@ -1,0 +1,75 @@
+ // The validated Rust bootstrap still owns atomic funding and enrollment.
+ // The TypeScript SDK now builds the only movement plan and native proof.
+ // Private, freshly generated synthetic role material crosses ONLY the
+ // anonymous child stdin pipe. No signing seed, wallet file or old note is
+ // accepted. No private fields are printed or retained in evidence.
+ let initial=State::new(tier).map_err(|_|anyhow!("local economics"))?;
+ let econ=Market{ring:ring_id,mint,tree_id,reserve,trader:trader_addr,creator,platform};
+ let intent=econ.preview(&initial,0,Action::Buy{max_quote:AMOUNT,min_base:1}).map_err(|_|anyhow!("local preview"))?;
+ let next=intent.successor().snapshot();let receipt=intent.receipt();
+ let accounted=intent.successor().accounted_quote().map_err(|_|anyhow!("local accounted quote"))?;
+ ensure!(receipt.base_out==3_223_654_693_883&&next.quote==97_000_000&&receipt.fee==3_000_000&&receipt.unused_quote==0&&accounted==AMOUNT);
+ let mut context=json!({"schema":"GHOST_V48_FRESH_RUST_FUNDED_TS_FIXTURE_1","marketRecord":hex::encode(&reserved),"base":v47_opening(&base_note,reserve)?,"membership":{"root":hex::encode(actual_root),"count":count.to_string(),"position":witness.leaf_index.to_string(),"path":witness.path.iter().map(hex::encode).collect::<Vec<_>>()},"trader":{"owner":hex::encode(trader.pubkey().to_bytes()),"nullifierPublicKey":hex::encode(trader_addr.nullifier_pubkey)},"traderDeposit":{"note":v47_opening(&actor_note,trader_addr)?,"nullifier":hex::encode(actor_note.nullifier)},"roles":{"reserve":hex::encode(reserve.to_bytes()),"creator":hex::encode(creator.to_bytes()),"platform":hex::encode(platform.to_bytes()),"trader":hex::encode(trader_addr.to_bytes())},"fixtureReserveViewing":hex::encode(&*reserve_viewer.viewing_key.secret_bytes()),"fixtureTraderNullifier":hex::encode(&*trader.nullifier_key.secret()),"assetId":USDC_ASSET_ID.to_string(),"payer":payer.to_string(),"creator":creator_key.pubkey().to_string(),"platform":platform_key.pubkey().to_string(),"traderAddress":trader.pubkey().to_string(),"tree":env.tree.to_string()});
+ let site=std::env::var("GHOST_V47_SITE")?;let runtime=std::env::var("GHOST_V47_RUNTIME")?;let token=std::env::var("GHOST_V47_TOKEN_ELF")?;
+ let signers:[&dyn Signer;4]=[&env.payer,&creator_key,&platform_key,trader];
+ let envelope=v47_run(&site,&runtime,&token,&root,&mut context,&signers)?;
+ let result=&envelope["result"];let verified=&envelope["verification"];
+ ensure!(result["typescriptNativePlanGeneration"]=="EXERCISED_PINNED_TYPESCRIPT_SDK"&&result["nativePlannerProof"]=="EXERCISED_PINNED_TYPESCRIPT_SDK"&&result["liveRecoveryReads"]==12&&result["independentRecoveryReads"]==12,"new runtime gate incomplete");
+ let settled=fetch_account(rpc,&market)?;ensure!(settled.owner==APP&&settled.data.len()==600&&settled.data[9]==1&&settled.data[496..504]==1u64.to_le_bytes());
+ let settled_head=hex::encode(&settled.data[504..536]);ensure!(result["head"].as_str()==Some(settled_head.as_str()));
+ let values=verified["anchors"].as_array().context("missing TypeScript outputs")?;ensure!(values.len()==3);
+ let anchors=values.iter().map(|x|v48_word(x)).collect::<Result<Vec<_>>>()?;
+ ensure!(anchors[0]!=anchors[1]&&anchors[0]!=anchors[2]&&anchors[1]!=anchors[2],"duplicate output commitments");
+ ensure!(settled.data[536..568]==anchors[0]&&settled.data[568..600]==anchors[1]);
+ current_membership(&env,&anchors)?;
+ // Independently rebuild the trader UTXO from the actual fresh test owner,
+ // actual plan's output blinding and the separately computed fixed amount.
+ let received=indexed_note(Utxo{owner:trader_addr.signing_pubkey,asset:mint,amount:receipt.base_out,blinding:v48_word(&verified["traderBlinding"])?,ring_program_id:Some(ring_id),data:actor_note.utxo.data.clone()},trader,&env,env.tree)?;
+ ensure!(received.utxo.amount==receipt.base_out&&received.utxo_hash==anchors[2],"independent trader output mismatch");
+ fs::OpenOptions::new().write(true).create_new(true).open(root.join("evidence/v47-runtime.json"))?.write_all(serde_json::to_string(result)?.as_bytes())?;
+ println!("GHOST_V47_APPLICATION_RUNTIME_SETTLED version=1 tokens_raw={} principal_lamports={} fee_lamports={} finalized_steps=12",receipt.base_out,next.quote,receipt.fee);
+ println!("GHOST_V48_TYPESCRIPT_LEDGER_RECONCILIATION PASS");
+ Ok(())
+}
+fn v48_word(value:&Value)->Result<Word>{
+ let s=value.as_str().context("missing fixed output field")?;ensure!(s.len()==64,"fixed field width");
+ hex::decode(s)?.try_into().map_err(|_|anyhow!("invalid fixed field width"))
+}
+
+fn v47_opening(n:&WalletUtxo,a:ShieldedAddress)->Result<Value>{
+ ensure!(n.utxo.owner==a.signing_pubkey&&n.nullifier_pubkey==a.nullifier_pubkey);
+ Ok(json!({"owner":hex::encode(a.solana_address()?.to_bytes()),"nullifierPublicKey":hex::encode(n.nullifier_pubkey),"asset":hex::encode(n.utxo.asset.asset.to_bytes()),"amount":n.utxo.amount.to_string(),"blinding":hex::encode(n.utxo.blinding),"treeId":n.tree_id,"anchor":hex::encode(n.utxo_hash)}))
+}
+// Restricted test-only pipe; signing keys remain in Rust. This is not a
+// generic wallet bridge or a production custody design.
+fn v47_run(site:&str,runtime:&str,token:&str,root:&std::path::Path,context:&mut Value,signers:&[&dyn Signer;4])->Result<Value>{
+ let mut child=Command::new("timeout").args(["--signal=TERM","--kill-after=5s","900s","node","--import","tsx","ops/ghost-v47/run-runtime-v48-restart.mjs",runtime,token]).arg(root).current_dir(site).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+ let outcome=(||->Result<Value>{
+  let mut input=child.stdin.take().context("fixture input")?;let mut output=BufReader::new(child.stdout.take().context("fixture output")?);
+  writeln!(input,"{}",serde_json::to_string(&*context)?)?;input.flush()?;
+  // Drop the transport copies immediately; the runtime may have made copies.
+  *context=Value::Null;
+  let mut seen=std::collections::BTreeMap::<(String,String),std::collections::BTreeSet<String>>::new();
+  let mut expected_steps=vec![];
+  for phase in ["genesis","buy"] {for step in ["open","append-0","append-640","append-1280","seal",if phase=="genesis"{"bind"}else{"settle"}] {expected_steps.push((phase.to_string(),step.to_string()));}}
+  let mut index=0usize;let mut messages=0usize;let mut step_digest:Option<String>=None;
+  loop{
+   let mut line=String::new();ensure!(output.read_line(&mut line)?!=0&&line.len()<=16384,"private child protocol closed or oversized");let req:Value=serde_json::from_str(&line)?;
+   if req["kind"]=="result"{ensure!(index==12&&messages==25&&req["result"]["result"]=="PASSED_LOCAL_V48_TS_RESTART_RUNTIME","incomplete synthetic execution");return Ok(req);}
+   ensure!(req["kind"]=="sign"&&index<12&&messages<25,"unexpected fixture request");
+   let who=req["signer"].as_str().context("signer")?;let phase=req["operation"].as_str().context("operation")?;let step=req["step"].as_str().context("step")?;
+   let key=(phase.to_string(),step.to_string());ensure!(key==expected_steps[index],"unexpected fixture step");
+   let required:Vec<String>=if phase=="genesis" {if step=="bind"{vec![signers[0].pubkey().to_string(),signers[1].pubkey().to_string(),signers[2].pubkey().to_string()]}else{vec![signers[0].pubkey().to_string(),signers[1].pubkey().to_string()]}}else{vec![signers[0].pubkey().to_string(),signers[3].pubkey().to_string()]};
+   ensure!(required.iter().any(|a|a==who),"unexpected synthetic signer");
+   let message=hex::decode(req["message"].as_str().context("message")?)?;ensure!(!message.is_empty()&&message.len()<=4096&&message[0]==0x81,"only v1 fixture message");
+   let digest=hex::encode(Sha256::hash(&message)?);ensure!(req["messageSha256"].as_str()==Some(digest.as_str()),"message digest mismatch");
+   if let Some(expected)=&step_digest{ensure!(expected==&digest,"fixture signers received different messages");}else{step_digest=Some(digest);}
+   let group=seen.entry(key).or_default();ensure!(group.insert(who.to_owned()),"duplicate fixture signer");
+   let signer=signers.iter().find(|s|s.pubkey().to_string()==who).context("unknown synthetic signer")?;
+   let sig=signer.try_sign_message(&message)?;writeln!(input,"{}",json!({"kind":"signature","signature":hex::encode(sig.as_ref())}))?;input.flush()?;messages+=1;
+   if group.len()==required.len(){index+=1;step_digest=None;}
+  }
+ })();
+ if outcome.is_err(){let _=child.kill();}
+ let status=child.wait()?;ensure!(status.success(),"private application runtime exited unsuccessfully");outcome
+}

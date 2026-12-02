@@ -1,0 +1,46 @@
+--- worker-fix8.py
++++ worker-fix9.py
+@@ -10,6 +10,9 @@
+ XARK_SHA = '601877774fddc659c403e90fdce3c9d95e793bda41576d64a5df2e8c559751e5'
+ SIZES = {'genesis':(34,2688), 'transition':(52,3840)}
+ class Refusal(ValueError): pass
++class ConfigurationRefusal(Refusal):
++    """Fixed local configuration status; no paths or private values."""
++    def __init__(self,code):self.code=code;super().__init__('local workspace configuration refused')
+ def need(condition, reason):
+     if not condition: raise Refusal(reason)
+ def sha(path):
+@@ -63,8 +66,13 @@
+     return raw
+ def configured_directory(name):
+     value=os.environ.get(name,'');p=Path(value)
+-    need(bool(value) and p.is_absolute(),'missing absolute local workspace configuration')
+-    p=p.resolve(strict=True);need(p.is_dir(),'local workspace directory missing');return p
++    code={'GHOST_V47_CARGO_HOME':'cargo-directory','GHOST_V47_RUSTUP_HOME':'rustup-directory','GHOST_V47_UPSTREAM':'upstream-directory'}[name]
++    if not value or not p.is_absolute():raise ConfigurationRefusal(code)
++    try:
++        p=p.resolve(strict=True)
++        if not p.is_dir():raise ConfigurationRefusal(code)
++    except (OSError,RuntimeError):raise ConfigurationRefusal(code) from None
++    return p
+ def prepare_dependencies(job,circuit):
+     upstream=configured_directory('GHOST_V47_UPSTREAM')
+     (job/'upstream').symlink_to(upstream,target_is_directory=True)
+@@ -77,9 +85,14 @@
+ def environment(home):
+     # No inherited application credentials or RPC URLs. Existing compiler tools
+     # are available on PATH if required by the pinned Xark CLI.
+-    cargo=configured_directory('CARGO_HOME');rustup=configured_directory('RUSTUP_HOME')
+-    need(os.environ.get('RUSTUP_TOOLCHAIN')=='1.98.1','local Rust toolchain differs')
+-    need((rustup/'toolchains'/'1.98.1-x86_64-unknown-linux-gnu'/'bin'/'rustc').is_file(),'pinned local Rust compiler missing')
++    # Dedicated runner-owned settings survive Cargo/nextest normalization of
++    # standard RUSTUP_TOOLCHAIN. Neither caller JSON nor arbitrary inherited
++    # environment may select a compiler or dependency checkout.
++    cargo=configured_directory('GHOST_V47_CARGO_HOME');rustup=configured_directory('GHOST_V47_RUSTUP_HOME')
++    if os.environ.get('GHOST_V47_RUSTUP_TOOLCHAIN') not in ('1.98.1','1.98.1-x86_64-unknown-linux-gnu'):
++        raise ConfigurationRefusal('toolchain-name')
++    compiler=rustup/'toolchains'/'1.98.1-x86_64-unknown-linux-gnu'/'bin'/'rustc'
++    if not compiler.is_file() or not os.access(compiler,os.X_OK):raise ConfigurationRefusal('compiler-unavailable')
+     return {'HOME':str(home),'PATH':os.environ.get('PATH','/usr/bin:/bin'),'LANG':'C.UTF-8','LC_ALL':'C','CARGO_NET_OFFLINE':'true','TERM':'dumb','RUST_BACKTRACE':'0','RUST_MIN_STACK':'16777216','CARGO_HOME':str(cargo),'RUSTUP_HOME':str(rustup),'RUSTUP_TOOLCHAIN':'1.98.1','RUSTUP_AUTO_INSTALL':'0','RUSTUP_NO_UPDATE_CHECK':'1'}
+ def run(cmd,cwd,home,timeout,input_bytes=None,capture=False):
+     p=subprocess.Popen([str(x) for x in cmd],cwd=cwd,env=environment(home),stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,stdout=subprocess.PIPE if capture else subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)

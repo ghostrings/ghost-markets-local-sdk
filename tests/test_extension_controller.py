@@ -1,0 +1,79 @@
+"""Exercise the local controller and actual Node gate over localhost HTTP.
+Test-double receipts only; no real browser, ledger, proof or signer.
+"""
+import importlib.util
+import os
+import tempfile
+import threading
+import json
+import time
+import http.client
+from urllib.parse import urlsplit
+from pathlib import Path
+
+KIT=Path(__file__).resolve().parents[1]
+spec=importlib.util.spec_from_file_location('v48controller', KIT/'wallet-browser/controller.py')
+c=importlib.util.module_from_spec(spec);spec.loader.exec_module(c)
+os.umask(0o077)
+
+def commands(run):
+    run.command('Test double',['node',str(KIT/'tests/extension-controller-fixture.mjs'),str(run.gate),run.payer])
+    d=run.directory/'mock-runtime';(d/'evidence').mkdir(parents=True,mode=0o700)
+    r={'result':'PASSED_LOCAL_V48_EXTENSION_RUNTIME','scope':'FIXED_SYNTHETIC_LOCAL_GENESIS_AND_FIRST_BUY','proofsGeneratedAndVerified':2,'finalizedCoordinatorTransactions':12,'version':'1','tokensRaw':'3223654693883','principalLamports':'97000000','feeLamports':'3000000','creatorDue':'900000','platformDue':'2100000','browserReview':'EXPLICIT_LOCAL_V1_WALLET_SIGNATURES','browserReviews':12,'browserWallet':'EXERCISED_LOCAL_V1_FEE_PAYER','typescriptNativePlanGeneration':'EXERCISED_PINNED_TYPESCRIPT_SDK','nativePlannerProof':'EXERCISED_PINNED_TYPESCRIPT_SDK','fundingEnrollment':'RUST_BOOTSTRAP_FRESH_SYNTHETIC_ROLES','liveRecoveryReads':12,'independentRecoveryReads':12,'permanentLiquidityLock':'NOT_ESTABLISHED','production':'BLOCKED','release':'BLOCKED','browserWalletSignatures':12,'executionPayer':run.payer,'explicitCreateAndBuy':True,'interruptedSenderMatches':1,'interruptedBrowserRecovery':'GENESIS_SENDER_ACK_DISCARDED_SIGKILL_RECOVERED','uncertainSendRecovery':'DISCARDED_LOCAL_ACK_FINALIZED_EXACT_WIRE_NO_RESUBMIT','legacyEmberButtons':'UNCHANGED','receipts':[dict(x,slot=i+1) for i,x in enumerate(run.finalized)]}
+    c.write_once(d/'evidence/v47-runtime.json',r);run.workspace=d
+
+def until(fn):
+    for _ in range(500):
+        x=fn()
+        if x:return x
+        time.sleep(.025)
+    raise AssertionError('Test condition timed out')
+
+def test(mode):
+    with tempfile.TemporaryDirectory(prefix='v48-protocol-test-') as name:
+        bundle=Path(name)/'wallet.js';bundle.write_text('// test double');r=c.WalletRun(Path(name),[],commands=commands);srv,url=c.serve(r,bundle)
+        t=threading.Thread(target=srv.serve_forever,daemon=True);t.start()
+        u=urlsplit(url);origin=f'http://{u.netloc}'
+        def req(route,body=None,origin_override=None,fullpath=False):
+            conn=http.client.HTTPConnection(u.hostname,u.port,timeout=3)
+            headers={} if body is None else {'Content-Type':'application/json','Origin':origin_override or origin}
+            try:
+                conn.request('GET' if body is None else 'POST',route if fullpath else u.path+route,body=None if body is None else json.dumps(body),headers=headers)
+                response=conn.getresponse();data=response.read()
+                return response.status,data
+            finally:conn.close()
+        def state():
+            code,data=req('state');assert code==200;return json.loads(data)
+        try:
+            assert all(req(route)[0]==200 for route in ('','create','token','routes.js','app.js','style.css'))
+            assert req('create/buy',{})[0]==409 and req('token/start',{})[0]==409 and req('start',{})[0]==409
+            assert state()['status']=='READY'
+            assert req('create/start',{},origin_override='https://example.invalid')[0]==409
+            assert req('/bad/state',fullpath=True)[0]==403
+            body={'payer':'A'*44,'disposableLocalOnly':True}
+            assert req('create/start',body)[0]==200 and req('create/start',body)[0]==409
+            assert req('token/buy',{'amountLamports':'100000000'})[0]==409
+            assert req('sendTransaction',{})[0]==409
+            if mode=='reject':
+                p=until(lambda:state()['pending']);assert req('decision',{'id':p['id'],'messageSha256':p['messageSha256'],'decision':'reject'})[0]==200
+                until(lambda:state()['status']=='STOPPED');assert r.approved==0 and not r.finalized and not (Path(name)/'result.json').exists()
+                print('PASS rejection stops before any receipt')
+            else:
+                for i in range(1,13):
+                    if i==7:
+                        until(lambda:state()['buyReady']);assert req('token/buy',{'amountLamports':'1'})[0]==409
+                        assert req('token/buy',{'amountLamports':'100000000'})[0]==200 and req('token/buy',{'amountLamports':'100000000'})[0]==409
+                    p=until(lambda:state()['pending']);assert p['id']==f'{i:02}' and p['wire']=='AQID' and 'secret' not in p
+                    bad={'id':p['id'],'messageSha256':'f'*64,'decision':'approve'};assert req('decision',bad)[0]==409
+                    good={'id':p['id'],'messageSha256':p['messageSha256'],'decision':'approve','signedWire':'AQID'};assert req('decision',good)[0]==200
+                    assert req('decision',good)[0]==409
+                    until(lambda:len(state()['finalized'])>=i)
+                until(lambda:state()['status']=='PASSED');assert r.approved==12 and len(r.finalized)==12
+                assert json.loads((Path(name)/'result.json').read_text())['result']=='TEST_DOUBLE_ONLY'
+                print('PASS 12 reviewed messages, 12 test-double receipts, stale digest, duplicate start/approval, wrong-origin and unknown route rejection')
+        finally:
+            r.stop();srv.shutdown();srv.server_close();t.join()
+            if r.thread:r.thread.join(timeout=15);assert not r.thread.is_alive()
+
+for mode in ('success','reject'):test(mode)
+print('GHOST_V48_EXTENSION_CONTROLLER_PROTOCOL_TEST_DOUBLES 2/2 PASS')
